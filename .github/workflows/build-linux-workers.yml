@@ -1,0 +1,218 @@
+name: Build Linux Voice Workers
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+      - 'V*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-arm64
+            runner: ubuntu-24.04-arm
+            platform: aarch64
+            expect: ARM aarch64
+          - arch: linux-x64
+            runner: ubuntu-24.04
+            platform: x86_64
+            expect: x86-64
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bzip2 file binutils curl ca-certificates
+
+      - name: Fetch pinned dependencies
+        run: |
+          bash scripts/fetch-deps.sh \
+            --deps-dir "${{ github.workspace }}/deps" \
+            --arch "${{ matrix.platform }}"
+
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTWOW_DEPS_DIR="${{ github.workspace }}/deps" \
+            -DTWOW_BUILD_WORKER_TESTS=ON
+
+      - name: Build all worker targets
+        run: |
+          cmake --build build --parallel "$(nproc)" --target \
+            twow-voice-stt twow-voice-tts twow-voice-workers-tests
+
+      - name: Run twow-voice-workers-tests
+        run: |
+          ./build/twow-voice-workers-tests
+
+      - name: Verify ELF architecture and dynamic linkage
+        run: |
+          for bin in build/twow-voice-stt build/twow-voice-tts; do
+            echo "== file: ${bin}"
+            file "${bin}"
+            if ! file -b "${bin}" | grep -Fq "${{ matrix.expect }}"; then
+              echo "ERROR: ${bin} is not '${{ matrix.expect }}'" >&2
+              exit 1
+            fi
+
+            echo "== ldd: ${bin}"
+            ldd_out="$(ldd "${bin}")"
+            printf '%s\n' "${ldd_out}"
+            if printf '%s\n' "${ldd_out}" | grep -Fq "not found"; then
+              echo "ERROR: ${bin} has unresolved shared library dependencies" >&2
+              exit 1
+            fi
+          done
+
+      - name: Live TWV1 pipe smoke test (--handshake-only)
+        run: |
+          python3 - "$PWD/build/twow-voice-stt" "$PWD/build/twow-voice-tts" <<'PY'
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+
+          MAGIC = 0x54575631
+          HEADER = struct.Struct('<IBII')
+          MAX_PAYLOAD = 1048576
+          FRAME_HELLO = 0x01
+          FRAME_READY = ord('R')
+          FRAME_QUIT = ord('Q')
+
+
+          def read_exact(stream, count):
+              chunks = []
+              remaining = count
+              while remaining > 0:
+                  chunk = stream.read(remaining)
+                  if not chunk:
+                      break
+                  chunks.append(chunk)
+                  remaining -= len(chunk)
+              return b''.join(chunks)
+
+
+          def write_frame(stream, frame_type, job_id, payload=b''):
+              stream.write(HEADER.pack(MAGIC, frame_type, job_id, len(payload)) + payload)
+              stream.flush()
+
+
+          def smoke(binary):
+              nonce = bytes(range(1, 33))
+              hello = struct.pack('<I', 1) + nonce
+              errfile = tempfile.TemporaryFile()
+              proc = subprocess.Popen(
+                  [binary, '--handshake-only'],
+                  stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,
+                  stderr=errfile,
+              )
+              try:
+                  write_frame(proc.stdin, FRAME_HELLO, 0, hello)
+
+                  raw_header = read_exact(proc.stdout, HEADER.size)
+                  if len(raw_header) != HEADER.size:
+                      raise RuntimeError(
+                          'missing Ready frame header (got %d bytes)' % len(raw_header)
+                      )
+                  magic, frame_type, job_id, payload_len = HEADER.unpack(raw_header)
+                  if magic != MAGIC:
+                      raise RuntimeError('bad frame magic 0x%08x' % magic)
+                  if payload_len > MAX_PAYLOAD:
+                      raise RuntimeError('oversized payload %d' % payload_len)
+                  if payload_len != 8:
+                      raise RuntimeError(
+                          'Ready payload must be 8 bytes, got %d' % payload_len
+                      )
+                  payload = read_exact(proc.stdout, payload_len)
+                  if len(payload) != payload_len:
+                      raise RuntimeError('truncated Ready payload')
+                  if frame_type != FRAME_READY:
+                      raise RuntimeError(
+                          'expected Ready (R), got 0x%02x payload=%r'
+                          % (frame_type, payload[:200])
+                      )
+                  if job_id != 0:
+                      raise RuntimeError('Ready jobId must be 0, got %d' % job_id)
+                  ready_version, capabilities = struct.unpack('<II', payload)
+                  if ready_version != 1:
+                      raise RuntimeError('unexpected Ready protocol version %d' % ready_version)
+                  print(
+                      'Ready: protocolVersion=%d capabilities=0x%08x'
+                      % (ready_version, capabilities)
+                  )
+
+                  try:
+                      write_frame(proc.stdin, FRAME_QUIT, 0)
+                  except (BrokenPipeError, OSError):
+                      pass
+                  try:
+                      proc.stdin.close()
+                  except (BrokenPipeError, OSError):
+                      pass
+
+                  returncode = proc.wait(timeout=30)
+                  if returncode != 0:
+                      raise RuntimeError('worker exited with code %d' % returncode)
+              except Exception:
+                  try:
+                      proc.kill()
+                  except Exception:
+                      pass
+                  errfile.seek(0)
+                  sys.stderr.write('--- %s stderr ---\n' % binary)
+                  sys.stderr.write(errfile.read().decode('utf-8', 'replace'))
+                  try:
+                      proc.wait(timeout=5)
+                  except Exception:
+                      pass
+                  raise
+              finally:
+                  errfile.close()
+
+              print('OK: %s Hello -> Ready -> Quit (--handshake-only)' % binary)
+
+
+          for arg in sys.argv[1:]:
+              smoke(arg)
+          PY
+
+      - name: Stage binaries and generate SHA256SUMS.txt
+        run: |
+          stage="dist/twow-voice-workers-${{ matrix.arch }}"
+          rm -rf "${stage}"
+          mkdir -p "${stage}"
+          cp build/twow-voice-stt build/twow-voice-tts "${stage}/"
+          (
+            cd "${stage}"
+            sha256sum twow-voice-stt twow-voice-tts > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload twow-voice-workers-${{ matrix.arch }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: twow-voice-workers-${{ matrix.arch }}
+          path: dist/twow-voice-workers-${{ matrix.arch }}
+          if-no-files-found: error

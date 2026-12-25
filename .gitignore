@@ -1,0 +1,13 @@
+/deps/
+/build/
+/build-*/
+/dist/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.tar.bz2
+*.tar.gz
+*.zip
+.DS_Store

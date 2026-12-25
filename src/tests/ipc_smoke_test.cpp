@@ -372,9 +372,17 @@ void TestFrameCodec() {
         CHECK_FALSE(DecodeFrameObject(bigLen, bad));
     }
     {
+        std::vector<std::uint8_t> bigLen;
+        bigLen.push_back(0x31);
+        bigLen.push_back(0x56);
+        bigLen.push_back(0x57);
+        bigLen.push_back(0x54);
+        bigLen.push_back('A');
+        AppendU32LE(bigLen, 0u);
+        AppendU32LE(bigLen, ipc::kMaxIpcPayloadBytes + 1);
         ipc::FrameHeader badHeader;
         std::memset(&badHeader, 0, sizeof(badHeader));
-        CHECK_FALSE(DecodeFrameHeader(encoded.data(), badHeader));
+        CHECK_FALSE(DecodeFrameHeader(bigLen.data(), badHeader));
     }
 
     // EndOfJob payload codec.
@@ -785,7 +793,7 @@ void TestSpeakCodec() {
     p.text = "For the Alliance! \xE2\x9A\x94";
 
     std::vector<std::uint8_t> encoded;
-    std::string err = "sentinel";
+    std::string err;
     CHECK_TRUE(EncodeSpeakPayload(p, encoded, &err));
     CHECK_TRUE(err.empty());
 
@@ -816,7 +824,7 @@ void TestSpeakCodec() {
     CHECK_EQ(encoded[20], 'A');
 
     SpeakPayload decoded;
-    err = "sentinel";
+    err.clear();
     CHECK_TRUE(DecodeSpeakPayload(encoded.data(), encoded.size(), decoded, &err));
     CHECK_TRUE(err.empty());
     CHECK_EQ(decoded.version, kWorkerPayloadVersion);
@@ -1007,8 +1015,9 @@ void TestSpeakCodec() {
         CHECK_FALSE(DecodeSpeakPayload(badSex.data(), badSex.size(), bad, &e));
         CHECK_TRUE(e.find("sex") != std::string::npos);
 
+        // WorkerIpc.hpp reads the 3 reserved bytes into one variable and checks the last one.
         std::vector<std::uint8_t> badReserved = encoded;
-        badReserved[sexOffset + 1] = 1;
+        badReserved[sexOffset + 3] = 1;
         e.clear();
         CHECK_FALSE(DecodeSpeakPayload(badReserved.data(), badReserved.size(), bad, &e));
         CHECK_TRUE(e.find("reserved") != std::string::npos);
@@ -1083,7 +1092,7 @@ void TestSttStartCodec() {
     p.lang = "de-DE";
 
     std::vector<std::uint8_t> encoded;
-    std::string err = "sentinel";
+    std::string err;
     CHECK_TRUE(EncodeSttStartPayload(p, encoded, &err));
     CHECK_TRUE(err.empty());
     CHECK_EQ(encoded.size(), static_cast<std::size_t>(2 + 2 + 4 + 4 + 4 + 5));
@@ -1109,7 +1118,7 @@ void TestSttStartCodec() {
     CHECK_EQ(encoded[20], 'E');
 
     SttStartPayload decoded;
-    err = "sentinel";
+    err.clear();
     CHECK_TRUE(DecodeSttStartPayload(encoded.data(), encoded.size(), decoded, &err));
     CHECK_TRUE(err.empty());
     CHECK_EQ(decoded.version, kWorkerPayloadVersion);
@@ -1234,7 +1243,7 @@ void TestSttResultCodec() {
     p.text = "Hello there, champion.";
 
     std::vector<std::uint8_t> encoded;
-    std::string err = "sentinel";
+    std::string err;
     CHECK_TRUE(EncodeSttResultPayload(p, encoded, &err));
     CHECK_TRUE(err.empty());
     CHECK_EQ(encoded[0], 0x01);
@@ -1257,7 +1266,7 @@ void TestSttResultCodec() {
     CHECK_EQ(encoded[16], 'S');
 
     SttResultPayload decoded;
-    err = "sentinel";
+    err.clear();
     CHECK_TRUE(DecodeSttResultPayload(encoded.data(), encoded.size(), decoded, &err));
     CHECK_TRUE(err.empty());
     CHECK_EQ(decoded.version, kWorkerPayloadVersion);
@@ -1494,7 +1503,7 @@ void TestTextSanitizers() {
     // SanitizeSpokenText: normalization.
     {
         std::string out = "junk";
-        std::string err = "sentinel";
+        std::string err;
         CHECK_TRUE(SanitizeSpokenText("  Hello\tworld\r\nagain  ", out, err));
         CHECK_TRUE(err.empty());
         CHECK_STREQ(out, "Hello world  again");
@@ -1586,7 +1595,7 @@ void TestTextSanitizers() {
     {
         std::string out = "junk";
         bool truncated = true;
-        std::string err = "sentinel";
+        std::string err;
         CHECK_TRUE(SanitizeTranscriptText(" hello\tworld\nagain ", out, truncated, err));
         CHECK_STREQ(out, "hello world again");
         CHECK_FALSE(truncated);

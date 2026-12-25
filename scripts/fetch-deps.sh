@@ -261,8 +261,28 @@ fetch_sherpa() {
     rm -rf "${dest}"
     mv "${TMP_EXTRACT}" "${dest}"
     TMP_EXTRACT=""
+
+    # Normalize layout so CMake always finds include/sherpa-onnx/c-api/c-api.h and lib/*.a.
+    if [ ! -d "${dest}/lib" ] && [ -n "$(find "${dest}" -maxdepth 1 -type f -name '*.a' -print -quit)" ]; then
+        mkdir -p "${dest}/lib"
+        find "${dest}" -maxdepth 1 -type f -name '*.a' -exec mv -t "${dest}/lib" {} +
+    fi
+    if [ ! -f "${dest}/include/sherpa-onnx/c-api/c-api.h" ]; then
+        mkdir -p "${dest}/include/sherpa-onnx/c-api"
+        if [ -f "${dest}/c-api.h" ]; then
+            cp -f "${dest}/c-api.h" "${dest}/include/sherpa-onnx/c-api/c-api.h"
+        else
+            local capi_url="https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/5e66ba3db9e93f1b76a7ae748f15e343ecbb6786/sherpa-onnx/c-api/c-api.h"
+            echo "[fetch-deps] sherpa-onnx: fetching pinned c-api.h from ${capi_url}"
+            download_file "${capi_url}" "${dest}/include/sherpa-onnx/c-api/c-api.h" \
+                || die "failed to download pinned sherpa-onnx c-api.h"
+        fi
+    fi
+
     printf '%s\n' "${ARCH}" > "${marker}"
     echo "[fetch-deps] sherpa-onnx ${SHERPA_VERSION} (${ARCH}): extracted to ${dest}"
+    ls -la "${dest}"
+    ls -la "${dest}/lib" 2>/dev/null || true
 }
 
 echo "[fetch-deps] deps dir: ${DEPS_DIR}"

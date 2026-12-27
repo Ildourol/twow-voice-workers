@@ -108,7 +108,7 @@ jobs:
           help_out="$(./build/twow-voice-tts --help)"
           printf '%s\n' "${help_out}"
           for flag in "--backend" "--espeak-data" "--model-cache-mb"; do
-            if ! printf '%s\n' "${help_out}" | grep -Fq "${flag}"; then
+            if ! printf '%s\n' "${help_out}" | grep -Fq -- "${flag}"; then
               echo "ERROR: twow-voice-tts --help is missing expected Piper/VITS flag ${flag}" >&2
               exit 1
             fi

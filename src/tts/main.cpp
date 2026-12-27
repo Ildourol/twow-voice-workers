@@ -22,6 +22,8 @@
  */
 
 #include <sherpa-onnx/c-api/c-api.h>
+#include "workers_common/EspeakPhonemizer.hpp"
+#include "workers_common/TtsBackendPolicy.hpp"
 #include "workers_common/WorkerIpc.hpp"
 
 #define MINIAUDIO_IMPLEMENTATION
@@ -33,11 +35,13 @@
 #include "miniaudio.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <list>
 #include <memory>
 #include <string>
@@ -69,18 +73,23 @@ const char kGenerationExtra[] = "{\"max_reference_audio_len\": 10.0, \"seed\": 4
 
 void PrintUsage() {
     std::printf(
-        "twow-voice-tts - isolated offline PocketTTS worker\n"
+        "twow-voice-tts - isolated offline multi-backend TTS worker (VITS/Piper default, PocketTTS optional)\n"
         "\n"
         "Usage:\n"
         "  twow-voice-tts [options]\n"
         "\n"
         "Options:\n"
-        "  --model <dir>         Directory containing the PocketTTS ONNX/JSON model files\n"
-        "  --addon-root <dir>    Addon root holding voices/*.mp3 reference clips\n"
+        "  --model <dir>         Directory containing model files (PocketTTS or VITS/Piper)\n"
+        "  --backend <name>      Backend selection: vits (default), pocket, or auto\n"
+        "  --espeak-data <dir>   Optional espeak-ng-data directory for Piper/VITS models\n"
+        "  --addon-root <dir>    Addon root holding voices/*.mp3 reference clips (PocketTTS)\n"
         "  --threads <n>         ONNX Runtime threads (default 1, clamped 1..2)\n"
         "  --cache-mb <n>        In-process PCM cache size in MiB (default 64, 0 disables, max 512)\n"
+        "  --model-cache-mb <n>  LRU model cache MiB for VITS multi-model packs (default 1024, 128..8192)\n"
         "  --handshake-only      Validate Hello, reply Ready and handle Quit without loading ONNX\n"
-        "  --help                Show this help text\n");
+        "  --help                Show this help text\n"
+        "\n"
+        "Both '--name value' and '--name=value' forms are accepted.\n");
 }
 
 bool ParseIntStrict(const std::string& s, long& out) {
@@ -584,80 +593,9 @@ std::shared_ptr<const RefAudio> LoadDecodedReference(const std::string& path, Re
     return ref;
 }
 
-// ---------------------------------------------------------------- PCM cache
+// ---------------------------------------------------------------- PCM cache (uses ByteLruCache)
 
-class PcmCache {
-public:
-    explicit PcmCache(std::size_t maxBytes) : maxBytes_(maxBytes), bytes_(0) {}
-
-    bool Enabled() const { return maxBytes_ > 0; }
-
-    bool Get(const std::string& key, std::vector<std::int16_t>& out) {
-        const std::unordered_map<std::string, Entry>::iterator it = map_.find(key);
-        if (it == map_.end()) return false;
-        lru_.splice(lru_.begin(), lru_, it->second.it);
-        out = it->second.pcm;
-        return true;
-    }
-
-    void Put(const std::string& key, const std::vector<std::int16_t>& pcm) {
-        if (maxBytes_ == 0 || pcm.empty()) return;
-        const std::size_t entryBytes = pcm.size() * sizeof(std::int16_t);
-        if (entryBytes > maxBytes_) return;
-
-        const std::unordered_map<std::string, Entry>::iterator existing = map_.find(key);
-        if (existing != map_.end()) {
-            bytes_ -= existing->second.bytes;
-            lru_.erase(existing->second.it);
-            map_.erase(existing);
-        }
-        while (bytes_ + entryBytes > maxBytes_ && !lru_.empty()) {
-            const std::string oldest = lru_.back();
-            lru_.pop_back();
-            const std::unordered_map<std::string, Entry>::iterator oit = map_.find(oldest);
-            if (oit != map_.end()) {
-                bytes_ -= oit->second.bytes;
-                map_.erase(oit);
-            }
-        }
-        lru_.push_front(key);
-        Entry entry;
-        entry.pcm = pcm;
-        entry.bytes = entryBytes;
-        entry.it = lru_.begin();
-        map_[key] = entry;
-        bytes_ += entryBytes;
-    }
-
-private:
-    struct Entry {
-        std::vector<std::int16_t> pcm;
-        std::size_t bytes = 0;
-        std::list<std::string>::iterator it;
-    };
-    std::size_t maxBytes_;
-    std::size_t bytes_;
-    std::list<std::string> lru_;
-    std::unordered_map<std::string, Entry> map_;
-};
-
-std::string MakePcmCacheKey(const std::string& refPath,
-                            const std::string& lang,
-                            float speed,
-                            const std::string& text) {
-    std::uint32_t speedBits = 0;
-    std::memcpy(&speedBits, &speed, sizeof(speedBits));
-    std::string key;
-    key.reserve(refPath.size() + lang.size() + text.size() + 32);
-    key += refPath;
-    key.push_back('\x1f');
-    key += lang;
-    key.push_back('\x1f');
-    key += std::to_string(speedBits);
-    key.push_back('\x1f');
-    key += text;
-    return key;
-}
+typedef worker::ByteLruCache<std::string, std::vector<std::int16_t> > PcmCache;
 
 // ---------------------------------------------------------------- TTS engine
 
@@ -680,7 +618,111 @@ bool PickModelFile(const std::string& dir,
     return false;
 }
 
+bool ReadVitsVoiceJson(const std::string& vjPath,
+                       worker::VitsVoiceMetadata& outMeta,
+                       std::string& err) {
+    if (!FileExistsRegular(vjPath)) return true;
+    std::ifstream ifs(vjPath.c_str(), std::ios::binary);
+    if (!ifs) {
+        err = "failed to open voice.json";
+        return false;
+    }
+    std::string content;
+    char buf[4096];
+    while (content.size() < 65536u && ifs) {
+        const std::size_t want = std::min<std::size_t>(sizeof(buf), 65536u - content.size());
+        ifs.read(buf, static_cast<std::streamsize>(want));
+        const std::streamsize got = ifs.gcount();
+        if (got <= 0) break;
+        content.append(buf, static_cast<std::size_t>(got));
+    }
+    char extra = 0;
+    if (ifs && ifs.read(&extra, 1) && ifs.gcount() > 0) {
+        err = "voice.json exceeds 64 KiB limit";
+        return false;
+    }
+    if (!worker::ParseVoiceJsonMetadata(content, outMeta)) {
+        err = "invalid voice.json metadata";
+        return false;
+    }
+    return true;
+}
+
+void ScanVitsPackSubdirs(const std::string& packDir, std::vector<std::string>& outIds) {
+    outIds.clear();
+    if (packDir.empty()) return;
+#ifdef _WIN32
+    const std::string pattern = JoinPath(packDir, "*");
+    WIN32_FIND_DATAA fd;
+    std::memset(&fd, 0, sizeof(fd));
+    HANDLE h = FindFirstFileA(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+        const std::string name(fd.cFileName);
+        if (name == "." || name == "..") continue;
+        if (!worker::IsSafeVitsModelId(name)) continue;
+        const std::string sub = JoinPath(packDir, name);
+        if (FileExistsRegular(JoinPath(sub, "model.onnx")) &&
+            FileExistsRegular(JoinPath(sub, "tokens.txt"))) {
+            outIds.push_back(name);
+        }
+    } while (FindNextFileA(h, &fd) != 0);
+    FindClose(h);
+#else
+    DIR* dp = ::opendir(packDir.c_str());
+    if (dp == nullptr) return;
+    struct dirent* ent = nullptr;
+    while ((ent = ::readdir(dp)) != nullptr) {
+        const std::string name(ent->d_name);
+        if (name == "." || name == "..") continue;
+        if (!worker::IsSafeVitsModelId(name)) continue;
+        const std::string sub = JoinPath(packDir, name);
+        if (!IsRealDirectory(sub)) continue;
+        if (FileExistsRegular(JoinPath(sub, "model.onnx")) &&
+            FileExistsRegular(JoinPath(sub, "tokens.txt"))) {
+            outIds.push_back(name);
+        }
+    }
+    ::closedir(dp);
+#endif
+    std::sort(outIds.begin(), outIds.end());
+}
+
+struct VitsSession {
+    std::string modelId;
+    std::string modelPath;
+    std::string tokensPath;
+    std::string lexiconPath;
+    worker::VitsVoiceMetadata meta;
+    bool useEspeakPhonemizer = false;
+    const SherpaOnnxOfflineTts* tts = nullptr;
+
+    VitsSession() {}
+    VitsSession(const VitsSession&) = delete;
+    VitsSession& operator=(const VitsSession&) = delete;
+
+    ~VitsSession() {
+        if (tts != nullptr) {
+            SherpaOnnxDestroyOfflineTts(tts);
+            tts = nullptr;
+        }
+    }
+};
+
+typedef worker::ByteLruCache<std::string, std::shared_ptr<VitsSession> > VitsSessionCache;
+const std::size_t kVitsSessionEstBytes = 192u * 1024u * 1024u;
+
 struct TtsEngine {
+    worker::TtsBackend backend = worker::TtsBackend::Pocket;
+    bool isVitsPack = false;
+    int workerThreads = 1;
+    std::string packRootDir;
+    std::vector<std::string> packModelIds;
+    std::unique_ptr<VitsSessionCache> vitsCache;
+    std::shared_ptr<VitsSession> singleVitsSession;
+    std::string modelId;
     std::string lmFlowPath;
     std::string lmMainPath;
     std::string encoderPath;
@@ -688,6 +730,12 @@ struct TtsEngine {
     std::string textConditionerPath;
     std::string vocabJsonPath;
     std::string tokenScoresJsonPath;
+    std::string vitsModelPath;
+    std::string vitsTokensPath;
+    std::string vitsLexiconPath;
+    worker::VitsVoiceMetadata vitsMeta;
+    worker::EspeakPhonemizer phonemizer;
+    bool useEspeakPhonemizer = false;
     const SherpaOnnxOfflineTts* tts = nullptr;
 
     TtsEngine() {}
@@ -695,14 +743,92 @@ struct TtsEngine {
     TtsEngine& operator=(const TtsEngine&) = delete;
 
     ~TtsEngine() {
+        singleVitsSession.reset();
+        vitsCache.reset();
         if (tts != nullptr) {
             SherpaOnnxDestroyOfflineTts(tts);
             tts = nullptr;
         }
     }
 
-    bool Initialize(const std::string& modelDir, int threads, std::string& err) {
+    std::shared_ptr<VitsSession> LoadVitsSessionFromDir(const std::string& dir,
+                                                        const std::string& id,
+                                                        std::string& err) {
+        std::shared_ptr<VitsSession> sess(new VitsSession());
+        sess->modelId = id;
+        sess->modelPath = JoinPath(dir, "model.onnx");
+        sess->tokensPath = JoinPath(dir, "tokens.txt");
+        if (!ReadVitsVoiceJson(JoinPath(dir, "voice.json"), sess->meta, err)) {
+            return std::shared_ptr<VitsSession>();
+        }
+        const std::string lexiconCandidate = JoinPath(dir, "lexicon.txt");
+        const bool hasLexicon = FileExistsRegular(lexiconCandidate);
+        if (hasLexicon) {
+            sess->lexiconPath = lexiconCandidate;
+            sess->useEspeakPhonemizer = false;
+        } else {
+            if (!phonemizer.IsReady()) {
+                err = "VITS/Piper phonemizer unavailable";
+                return std::shared_ptr<VitsSession>();
+            }
+            sess->lexiconPath.clear();
+            sess->useEspeakPhonemizer = true;
+        }
+        SherpaOnnxOfflineTtsConfig config;
+        std::memset(&config, 0, sizeof(config));
+        config.model.vits.model = sess->modelPath.c_str();
+        config.model.vits.tokens = sess->tokensPath.c_str();
+        config.model.vits.lexicon = hasLexicon ? sess->lexiconPath.c_str() : nullptr;
+        config.model.vits.noise_scale = sess->meta.noiseScale;
+        config.model.vits.noise_scale_w = sess->meta.noiseW;
+        config.model.vits.length_scale = sess->meta.lengthScale;
+        config.model.num_threads = workerThreads;
+        config.model.provider = "cpu";
+        config.max_num_sentences = 1;
+        config.silence_scale = 0.2f;
+        sess->tts = SherpaOnnxCreateOfflineTts(&config);
+        if (sess->tts == nullptr) {
+            err = "failed to initialize VITS/Piper TTS engine for model: " + id;
+            return std::shared_ptr<VitsSession>();
+        }
+        return sess;
+    }
+
+    std::shared_ptr<VitsSession> GetOrLoadPackSession(const std::string& id, std::string& err) {
+        if (!isVitsPack || !vitsCache) {
+            return singleVitsSession;
+        }
+        std::shared_ptr<VitsSession> cached;
+        if (vitsCache->Get(id, cached) && cached && cached->tts != nullptr) {
+            return cached;
+        }
+        const std::string dir = JoinPath(packRootDir, id);
+        if (!IsRealDirectory(dir)) {
+            err = "VITS model directory not found: " + id;
+            return std::shared_ptr<VitsSession>();
+        }
+        std::shared_ptr<VitsSession> loaded = LoadVitsSessionFromDir(dir, id, err);
+        if (loaded) {
+            vitsCache->Put(id, loaded, kVitsSessionEstBytes);
+        }
+        return loaded;
+    }
+
+    bool HasPackModel(const std::string& id) const {
+        for (std::size_t i = 0; i < packModelIds.size(); ++i) {
+            if (packModelIds[i] == id) return true;
+        }
+        return false;
+    }
+
+    bool Initialize(const std::string& modelDir,
+                    worker::TtsBackend requestedBackend,
+                    const std::string& espeakDataDir,
+                    int threads,
+                    int modelCacheMb,
+                    std::string& err) {
         err.clear();
+        workerThreads = threads;
         if (modelDir.empty()) {
             err = "model directory is not configured";
             return false;
@@ -711,10 +837,68 @@ struct TtsEngine {
             err = "model directory not found";
             return false;
         }
-        if (!PickModelFile(modelDir, "lm_flow.int8.onnx", "lm_flow.onnx", lmFlowPath)) {
-            err = "missing model file: lm_flow.int8.onnx or lm_flow.onnx";
+        const std::size_t lastSlash = modelDir.find_last_of("/\\");
+        modelId = (lastSlash == std::string::npos) ? modelDir : modelDir.substr(lastSlash + 1);
+
+        const bool hasLmFlow = PickModelFile(modelDir, "lm_flow.int8.onnx", "lm_flow.onnx", lmFlowPath);
+        const bool hasVitsModel = FileExistsRegular(JoinPath(modelDir, "model.onnx"));
+        const bool hasVitsTokens = FileExistsRegular(JoinPath(modelDir, "tokens.txt"));
+        const worker::TtsBackend resolved = worker::DetectBackendFromFiles(
+            requestedBackend, hasLmFlow, hasVitsModel, hasVitsTokens);
+
+        if (resolved == worker::TtsBackend::Vits) {
+            backend = worker::TtsBackend::Vits;
+            isVitsPack = false;
+            if (!ReadVitsVoiceJson(JoinPath(modelDir, "voice.json"), vitsMeta, err)) {
+                return false;
+            }
+            const bool hasLexicon = FileExistsRegular(JoinPath(modelDir, "lexicon.txt"));
+            if (!hasLexicon) {
+                std::string phErr;
+                if (!phonemizer.Initialize(espeakDataDir, vitsMeta.espeakVoice, phErr)) {
+                    err = std::string("VITS/Piper phonemizer unavailable: ") + phErr;
+                    return false;
+                }
+            }
+            singleVitsSession = LoadVitsSessionFromDir(modelDir, modelId, err);
+            if (!singleVitsSession) return false;
+            vitsModelPath = singleVitsSession->modelPath;
+            vitsTokensPath = singleVitsSession->tokensPath;
+            vitsLexiconPath = singleVitsSession->lexiconPath;
+            useEspeakPhonemizer = singleVitsSession->useEspeakPhonemizer;
+            return true;
+        }
+
+        // Check if modelDir is a VITS multi-model pack folder (e.g. spoken-players-en/).
+        if ((requestedBackend == worker::TtsBackend::Vits ||
+             requestedBackend == worker::TtsBackend::Auto) &&
+            !hasLmFlow && !hasVitsModel) {
+            ScanVitsPackSubdirs(modelDir, packModelIds);
+            if (!packModelIds.empty()) {
+                backend = worker::TtsBackend::Vits;
+                isVitsPack = true;
+                packRootDir = modelDir;
+                std::string phErr;
+                if (!phonemizer.Initialize(espeakDataDir, "en-us", phErr)) {
+                    err = std::string("VITS/Piper pack phonemizer unavailable: ") + phErr;
+                    return false;
+                }
+                std::size_t budgetMb = static_cast<std::size_t>(modelCacheMb < 192 ? 192 : modelCacheMb);
+                vitsCache.reset(new VitsSessionCache(budgetMb * 1024u * 1024u));
+                const std::string warmId = worker::MapRaceSexToVitsModelId("1", 1u, packModelIds);
+                std::shared_ptr<VitsSession> warm = GetOrLoadPackSession(warmId, err);
+                if (!warm) return false;
+                modelId = warmId;
+                return true;
+            }
+        }
+
+        if (resolved != worker::TtsBackend::Pocket) {
+            err = "missing recognized model layout (PocketTTS lm_flow*.onnx, VITS model.onnx+tokens.txt, or VITS pack subdirs)";
             return false;
         }
+
+        backend = worker::TtsBackend::Pocket;
         if (!PickModelFile(modelDir, "lm_main.int8.onnx", "lm_main.onnx", lmMainPath)) {
             err = "missing model file: lm_main.int8.onnx or lm_main.onnx";
             return false;
@@ -892,13 +1076,71 @@ bool HandleSpeak(const worker::WorkerFrame& frame,
                        err.empty() ? "spoken text rejected" : ("spoken text rejected: " + err));
     }
 
-    if (engine == nullptr || engine->tts == nullptr) {
+    if (engine == nullptr || (engine->backend != worker::TtsBackend::Vits && engine->tts == nullptr)) {
         return FailJob(sink, jobId, "TTS engine is not loaded");
     }
 
-    const std::string refPath = ResolveReferenceClip(speak, clips, addonRootNorm, modelDirNorm);
-    if (refPath.empty()) {
-        return FailJob(sink, jobId, "no reference voice clip available");
+    const std::chrono::steady_clock::time_point jobStart = std::chrono::steady_clock::now();
+    const bool isVits = (engine->backend == worker::TtsBackend::Vits);
+    std::string refPath;
+    std::string resolvedModelId = engine->modelId;
+    std::shared_ptr<VitsSession> vitsSession;
+    int vitsSid = 0;
+    if (isVits) {
+        if (!speak.voiceKey.empty()) {
+            std::string parsedModelId;
+            if (!worker::ParseVitsVoiceKey(speak.voiceKey, parsedModelId, vitsSid)) {
+                return FailJob(sink, jobId, "invalid VITS voiceKey (expected vits:<model_id>:<sid>)");
+            }
+            if (engine->isVitsPack) {
+                if (!engine->HasPackModel(parsedModelId)) {
+                    return FailJob(sink, jobId, "VITS voiceKey modelId not found in pack");
+                }
+                std::string loadErr;
+                vitsSession = engine->GetOrLoadPackSession(parsedModelId, loadErr);
+                if (!vitsSession) {
+                    return FailJob(sink, jobId, loadErr.empty() ? "failed to load VITS model" : loadErr);
+                }
+            } else {
+                if (parsedModelId != engine->modelId) {
+                    return FailJob(sink, jobId, "VITS voiceKey modelId does not match loaded model");
+                }
+                vitsSession = engine->singleVitsSession;
+            }
+            if (!vitsSession || vitsSid < 0 || vitsSid >= vitsSession->meta.speakerCount) {
+                return FailJob(sink, jobId, "VITS speaker id out of range");
+            }
+            resolvedModelId = vitsSession->modelId;
+        } else if (engine->isVitsPack) {
+            const std::string pickedId = worker::MapRaceSexToVitsModelId(
+                speak.race, speak.sex, engine->packModelIds);
+            std::string loadErr;
+            vitsSession = engine->GetOrLoadPackSession(pickedId, loadErr);
+            if (!vitsSession) {
+                return FailJob(sink, jobId, loadErr.empty() ? "failed to load VITS model" : loadErr);
+            }
+            resolvedModelId = vitsSession->modelId;
+            vitsSid = worker::PickDeterministicVitsSpeakerId(
+                speak.speakerName, vitsSession->meta.speakerCount);
+        } else {
+            vitsSession = engine->singleVitsSession;
+            if (!vitsSession) {
+                return FailJob(sink, jobId, "VITS session is not loaded");
+            }
+            resolvedModelId = vitsSession->modelId;
+        }
+    } else {
+        refPath = ResolveReferenceClip(speak, clips, addonRootNorm, modelDirNorm);
+        if (refPath.empty()) {
+            return FailJob(sink, jobId, "no reference voice clip available");
+        }
+    }
+
+    const std::uint64_t preElapsedMs = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - jobStart).count());
+    if (worker::IsTtlExpired(speak.expiryMs, preElapsedMs)) {
+        return sink.Emit(MakeEndFrame(jobId, ipc::JobEndStatus::Expired));
     }
 
     float speed = speak.speed;
@@ -913,31 +1155,51 @@ bool HandleSpeak(const worker::WorkerFrame& frame,
     std::string cacheKey;
     std::vector<std::int16_t> pcm;
     if (cacheEligible) {
-        cacheKey = MakePcmCacheKey(refPath, speak.lang, speed, text);
+        cacheKey = worker::MakeVersionedPcmCacheKey(
+            engine->backend, resolvedModelId, vitsSid, refPath, speak.lang, speed, 0.0f, text);
         if (pcmCache.Get(cacheKey, pcm)) {
             if (!EmitPcmChunks(sink, jobId, pcm)) return false;
             return sink.Emit(MakeEndFrame(jobId, ipc::JobEndStatus::Ok));
         }
     }
 
-    const std::shared_ptr<const RefAudio> ref = LoadDecodedReference(refPath, refCache);
-    if (!ref || ref->samples.empty() || ref->sampleRate <= 0) {
-        return FailJob(sink, jobId, "failed to decode reference audio");
-    }
-
     SherpaOnnxGenerationConfig genConfig;
     std::memset(&genConfig, 0, sizeof(genConfig));
     genConfig.silence_scale = 0.2f;
     genConfig.speed = speed;
-    genConfig.sid = 0;
-    genConfig.reference_audio = ref->samples.data();
-    genConfig.reference_audio_len = static_cast<std::int32_t>(ref->samples.size());
-    genConfig.reference_sample_rate = ref->sampleRate;
-    genConfig.reference_text = nullptr;
-    genConfig.extra = kGenerationExtra;
+    genConfig.sid = vitsSid;
 
+    std::shared_ptr<const RefAudio> ref;
+    std::vector<std::int32_t> phonemeCps;
+    std::vector<std::int32_t> phonemeLens;
+    if (!isVits) {
+        ref = LoadDecodedReference(refPath, refCache);
+        if (!ref || ref->samples.empty() || ref->sampleRate <= 0) {
+            return FailJob(sink, jobId, "failed to decode reference audio");
+        }
+        genConfig.reference_audio = ref->samples.data();
+        genConfig.reference_audio_len = static_cast<std::int32_t>(ref->samples.size());
+        genConfig.reference_sample_rate = ref->sampleRate;
+        genConfig.reference_text = nullptr;
+        genConfig.extra = kGenerationExtra;
+    } else if (vitsSession->useEspeakPhonemizer) {
+        std::string phErr;
+        if (!engine->phonemizer.SetVoice(vitsSession->meta.espeakVoice, phErr)) {
+            return FailJob(sink, jobId,
+                           phErr.empty() ? "espeak-ng voice selection failed" : phErr);
+        }
+        if (!engine->phonemizer.PhonemizeToSherpa(text, phonemeCps, phonemeLens, phErr)) {
+            return FailJob(sink, jobId,
+                           phErr.empty() ? "espeak-ng phonemization failed" : phErr);
+        }
+        genConfig.phoneme_codepoints = phonemeCps.data();
+        genConfig.phoneme_codepoints_lens = phonemeLens.data();
+        genConfig.phoneme_codepoints_num_sentences = static_cast<std::int32_t>(phonemeLens.size());
+    }
+
+    const SherpaOnnxOfflineTts* const activeTts = isVits ? vitsSession->tts : engine->tts;
     const SherpaOnnxGeneratedAudio* audio = SherpaOnnxOfflineTtsGenerateWithConfig(
-        engine->tts, text.c_str(), &genConfig, nullptr, nullptr);
+        activeTts, text.c_str(), &genConfig, nullptr, nullptr);
     if (audio == nullptr) {
         return FailJob(sink, jobId, "TTS generation failed");
     }
@@ -960,7 +1222,13 @@ bool HandleSpeak(const worker::WorkerFrame& frame,
     }
 
     if (cacheEligible) {
-        pcmCache.Put(cacheKey, pcm);
+        pcmCache.Put(cacheKey, pcm, pcm.size() * sizeof(std::int16_t));
+    }
+    const std::uint64_t emitElapsedMs = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - jobStart).count());
+    if (worker::IsTtlExpired(speak.expiryMs, emitElapsedMs)) {
+        return sink.Emit(MakeEndFrame(jobId, ipc::JobEndStatus::Expired));
     }
     if (!EmitPcmChunks(sink, jobId, pcm)) return false;
     return sink.Emit(MakeEndFrame(jobId, ipc::JobEndStatus::Ok));
@@ -976,28 +1244,54 @@ int main(int argc, char** argv) {
 
     std::string modelDir;
     std::string addonRoot;
+    std::string espeakDataDir;
+    worker::TtsBackend requestedBackend = worker::TtsBackend::Vits;
     int threads = 1;
     int cacheMb = 64;
+    int modelCacheMb = 1024;
     bool handshakeOnly = false;
 
     for (int i = 1; i < argc; ++i) {
-        const std::string arg = (argv[i] != nullptr) ? std::string(argv[i]) : std::string();
+        const std::string rawArg = (argv[i] != nullptr) ? std::string(argv[i]) : std::string();
+        std::string arg;
+        bool hasInline = false;
+        std::string inlineVal;
+        worker::SplitCliOption(rawArg, arg, hasInline, inlineVal);
+
         if (arg == "--help" || arg == "-h") {
             PrintUsage();
             return 0;
         }
         if (arg == "--handshake-only") {
+            if (hasInline) {
+                std::fprintf(stderr, "twow-voice-tts: --handshake-only takes no value\n");
+                return 2;
+            }
             handshakeOnly = true;
             continue;
         }
-        if (arg == "--model" || arg == "--addon-root" || arg == "--threads" || arg == "--cache-mb") {
-            if (i + 1 >= argc || argv[i + 1] == nullptr) {
-                std::fprintf(stderr, "twow-voice-tts: missing value for %s\n", arg.c_str());
-                return 2;
+        if (arg == "--model" || arg == "--backend" || arg == "--espeak-data" ||
+            arg == "--addon-root" || arg == "--threads" || arg == "--cache-mb" ||
+            arg == "--model-cache-mb") {
+            std::string value;
+            if (hasInline) {
+                value = inlineVal;
+            } else {
+                if (i + 1 >= argc || argv[i + 1] == nullptr) {
+                    std::fprintf(stderr, "twow-voice-tts: missing value for %s\n", arg.c_str());
+                    return 2;
+                }
+                value = std::string(argv[++i]);
             }
-            const std::string value(argv[++i]);
             if (arg == "--model") {
                 modelDir = value;
+            } else if (arg == "--backend") {
+                if (!worker::ParseBackendArg(value, requestedBackend)) {
+                    std::fprintf(stderr, "twow-voice-tts: invalid --backend value (use pocket|vits|auto)\n");
+                    return 2;
+                }
+            } else if (arg == "--espeak-data") {
+                espeakDataDir = value;
             } else if (arg == "--addon-root") {
                 addonRoot = value;
             } else if (arg == "--threads") {
@@ -1009,6 +1303,15 @@ int main(int argc, char** argv) {
                 if (parsed < 1) parsed = 1;
                 if (parsed > 2) parsed = 2;
                 threads = static_cast<int>(parsed);
+            } else if (arg == "--model-cache-mb") {
+                long parsed = 0;
+                if (!ParseIntStrict(value, parsed)) {
+                    std::fprintf(stderr, "twow-voice-tts: invalid --model-cache-mb value\n");
+                    return 2;
+                }
+                if (parsed < 128) parsed = 128;
+                if (parsed > 8192) parsed = 8192;
+                modelCacheMb = static_cast<int>(parsed);
             } else {
                 long parsed = 0;
                 if (!ParseIntStrict(value, parsed)) {
@@ -1044,16 +1347,23 @@ int main(int argc, char** argv) {
     ClipIndex clips;
     if (!handshakeOnly) {
         std::string initErr;
-        if (!engine.Initialize(modelDirNorm, threads, initErr)) {
+        if (!engine.Initialize(modelDirNorm, requestedBackend, espeakDataDir, threads, modelCacheMb, initErr)) {
             sink.Emit(MakeFatalFrame(0, initErr.empty() ? "TTS engine initialization failed" : initErr));
             return 1;
         }
-        clips.Build(addonRootNorm);
+        if (engine.backend == worker::TtsBackend::Pocket) {
+            clips.Build(addonRootNorm);
+        }
     }
 
+    const std::uint32_t caps =
+        ((handshakeOnly && requestedBackend != worker::TtsBackend::Pocket) ||
+         (!handshakeOnly && engine.backend == worker::TtsBackend::Vits))
+            ? static_cast<std::uint32_t>(twow_voice::CAP_LOCAL_TTS_VITS)
+            : static_cast<std::uint32_t>(twow_voice::CAP_LOCAL_TTS_POCKET);
     std::vector<std::uint8_t> readyPayload;
     worker::AppendU32LE(readyPayload, 1u);
-    worker::AppendU32LE(readyPayload, static_cast<std::uint32_t>(twow_voice::CAP_LOCAL_TTS_POCKET));
+    worker::AppendU32LE(readyPayload, caps);
     worker::WorkerFrame readyFrame;
     readyFrame.type = ipc::FrameType::Ready;
     readyFrame.jobId = 0;

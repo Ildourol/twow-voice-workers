@@ -23,6 +23,7 @@ set(TWOW_SHERPA_STATIC_LIBS "" CACHE STRING
 set(TWOW_MINIAUDIO_DIR "${TWOW_DEPS_DIR}/miniaudio" CACHE PATH
     "Path to pinned miniaudio checkout (contains miniaudio.h)")
 option(TWOW_BUILD_WORKER_TESTS "Build standalone WorkerIpc smoke tests" ON)
+option(TWOW_ENABLE_ESPEAK_NG "Enable GPL-3.0 libespeak-ng phonemizer bridge for Piper/VITS in twow-voice-tts" OFF)
 
 set(TWOW_WORKER_INCLUDE_DIRS
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -43,6 +44,7 @@ set(GGML_CUDA OFF CACHE BOOL "Disable CUDA backend" FORCE)
 set(GGML_VULKAN OFF CACHE BOOL "Disable Vulkan backend" FORCE)
 set(GGML_METAL OFF CACHE BOOL "Disable Metal backend" FORCE)
 set(GGML_OPENCL OFF CACHE BOOL "Disable OpenCL backend" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "Avoid libgomp runtime dependency on Ubuntu Minimal" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "Disable host-specific -march tuning" FORCE)
 
 if(NOT EXISTS "${TWOW_WHISPER_DIR}/CMakeLists.txt")
@@ -166,6 +168,20 @@ target_include_directories(twow-voice-tts PRIVATE
     "${TWOW_SHERPA_INCLUDE_DIR}"
     "${TWOW_MINIAUDIO_DIR}"
 )
+
+if(TWOW_ENABLE_ESPEAK_NG)
+    find_path(ESPEAK_NG_INCLUDE_DIR NAMES espeak-ng/speak_lib.h)
+    find_library(ESPEAK_NG_LIBRARY NAMES espeak-ng)
+    if(NOT ESPEAK_NG_INCLUDE_DIR OR NOT ESPEAK_NG_LIBRARY)
+        message(FATAL_ERROR
+            "TWOW_ENABLE_ESPEAK_NG=ON but libespeak-ng was not found. "
+            "On Ubuntu 24.04 ARM64 install: sudo apt-get install libespeak-ng-dev. "
+            "On Windows pass -DESPEAK_NG_INCLUDE_DIR and -DESPEAK_NG_LIBRARY.")
+    endif()
+    target_compile_definitions(twow-voice-tts PRIVATE TWOW_USE_ESPEAK_NG=1)
+    target_include_directories(twow-voice-tts PRIVATE "${ESPEAK_NG_INCLUDE_DIR}")
+    target_link_libraries(twow-voice-tts PRIVATE "${ESPEAK_NG_LIBRARY}")
+endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(twow-voice-tts PRIVATE

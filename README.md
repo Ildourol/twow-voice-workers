@@ -8,7 +8,7 @@ integration module:
 | Worker | Direction | Runtime | Output |
 |---|---|---|---|
 | `twow-voice-stt` | 16 kHz mono float32 speech -> UTF-8 text | `whisper.cpp` + optional Silero VAD pre-gate | `SttResult` transcript, confidence, flags |
-| `twow-voice-tts` | UTF-8 text -> speech | `sherpa-onnx` PocketTTS + `miniaudio` reference-clip decoding | 24 kHz mono int16 PCM (`AudioPcm24k` frames) |
+| `twow-voice-tts` | UTF-8 text -> speech | `sherpa-onnx` **Piper/VITS** (default, with `libespeak-ng` phonemizer bridge & automatic race/gender switching); PocketTTS + `miniaudio` kept as optional legacy fallback | 24 kHz mono int16 PCM (`AudioPcm24k` frames) |
 
 Both programs are native executables with their inference libraries linked statically.
 They make **no network calls**, do **no model downloads**, load only explicitly supplied
@@ -75,7 +75,14 @@ On Ubuntu 24.04 (x64 or ARM64):
 ```bash
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  build-essential cmake git curl ca-certificates tar bzip2 file binutils python3
+  build-essential cmake git curl ca-certificates tar bzip2 file binutils python3 \
+  libespeak-ng-dev espeak-ng-data
+```
+
+On minimal runtime hosts (for example Ubuntu 24.04 Minimal ARM64 on OCI) running prebuilt workers, install the runtime package:
+
+```bash
+sudo apt-get install -y --no-install-recommends libespeak-ng1 espeak-ng-data
 ```
 
 ### Quick start (CI-equivalent)
@@ -89,6 +96,8 @@ bash scripts/fetch-deps.sh
 
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_OPENMP=OFF \
+  -DTWOW_ENABLE_ESPEAK_NG=ON \
   -DTWOW_DEPS_DIR="$PWD/deps" \
   -DTWOW_BUILD_WORKER_TESTS=ON
 
@@ -185,7 +194,8 @@ not accept positional arguments.
 
 - `twow-voice-stt` accepts both `--name value` and `--name=value` for value options;
   invalid/unknown arguments emit a `Fatal` frame and exit non-zero.
-- `twow-voice-tts` accepts only `--name value` (not `--name=value`); invalid/unknown
+- `twow-voice-tts` accepts both `--name value` and `--name=value` for value options
+  (including `--backend pocket|vits|auto`, default `vits`); invalid/unknown
   arguments print a diagnostic to `stderr` and exit with code `2`.
 
 ### Common flags
@@ -225,17 +235,22 @@ ends with exactly one `EndOfJob`.
 ### `twow-voice-tts`
 
 ```text
-twow-voice-tts --model <dir> [--addon-root <dir>] [options]
+twow-voice-tts --model <dir> [--backend pocket|vits|auto] [--espeak-data <dir>] [--addon-root <dir>] [options]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `--model <dir>` | required (unless `--handshake-only`) | Directory containing the seven PocketTTS ONNX/JSON files listed under [Models, weights, and voice clips](#models-weights-and-voice-clips). |
-| `--addon-root <dir>` | empty | Root directory holding `voices/*.mp3` reference clips. Addon-relative reference paths are resolved and sandboxed against this root. It is needed for normal addon voice clips; without it (or if no clip matches) the worker falls back to `loona.wav`/`bria.wav` in `--model`, and fails the `Speak` job if no reference clip is available. |
+| `--model <dir>` | required (unless `--handshake-only`) | Directory containing either: (a) PocketTTS ONNX/JSON files, (b) a single Piper/VITS model (`model.onnx`, `tokens.txt`, `voice.json`), **or** (c) a multi-model Piper/VITS pack folder containing race/gender subfolders (lazy-loaded with automatic race/gender selection and accent switching). |
+| `--backend <name>` | `vits` (CLI flag default) | Backend mode: `vits` (Piper/VITS — **recommended primary**, fast & multi-race), `pocket` (**optional fallback only** — do not download PocketTTS weights unless needed), or `auto`. |
+| `--espeak-data <dir>` | empty | Optional path to `espeak-ng-data` (required when built with `-DTWOW_ENABLE_ESPEAK_NG=ON` for Piper/VITS models without `lexicon.txt`). On Ubuntu 24.04 ARM64 this is typically `/usr/share/espeak-ng-data`. |
+| `--model-cache-mb <n>` | `1024` | Bounded LRU RAM cache budget (MiB, clamped `128..8192`) for lazy-loaded Piper/VITS multi-model packs (~192 MiB estimated per session; ~5 hot models at 1024 MiB). |
+| `--addon-root <dir>` | empty | Root directory holding `voices/*.mp3` reference clips (PocketTTS only). Addon-relative reference paths are resolved and sandboxed against this root. |
 | `--threads <n>` | `1` | ONNX Runtime synthesis threads, clamped to `1..2`. |
 | `--cache-mb <n>` | `64` | In-process PCM cache budget in MiB, clamped to `0..512`; `0` disables the cache. |
 | `--handshake-only` | off | Perform `Hello`/`Ready`/`Quit` handshake without loading ONNX or scanning clips; `Speak` jobs fail with `Fatal` + `EndOfJob(Error)`. |
 | `--help`, `-h` | — | Show usage and exit `0`. |
+
+**No voice weights are bundled in this repository.** For Piper/VITS multi-race voices, download directly from [`sahnetee/spoken-players`](https://huggingface.co/sahnetee/spoken-players) (see `mod-twow-voice-integration/docs/EXTERNAL_VITS_VOICES.md` for full Linux ARM64 & Windows 11 setup steps, SHA-256 verification, and licensing notices; `license: other` weights must NOT be uploaded to GitHub). For other languages with open licenses, see [`rhasspy/piper-voices`](https://huggingface.co/rhasspy/piper-voices).
 
 The TTS worker accepts `Speak` jobs and streams 24 kHz mono int16 LE PCM in
 `AudioPcm24k` frames (up to 8,192 samples per frame), ending every accepted job with
@@ -257,7 +272,18 @@ voice_models/
   stt/
     ggml-base-q8_0.bin              # Whisper GGML (base-q8_0 default; tiny/small optional)
     ggml-silero-v6.2.0.bin          # optional Silero VAD pre-gate
-  tts/
+  vits/
+    spoken-players-en/              # Standard Piper/VITS English pack (48 race/gender folders, downloaded externally)
+      human_male/
+        model.onnx
+        tokens.txt
+        voice.json
+      orc_male/
+      dwarf_male/
+      leaders/
+      murloc/
+      ...
+  tts/                              # Optional legacy PocketTTS fallback ONLY (not required)
     encoder.onnx
     decoder.int8.onnx               # fallback name: decoder.onnx
     lm_flow.int8.onnx               # fallback name: lm_flow.onnx
@@ -265,25 +291,27 @@ voice_models/
     text_conditioner.onnx
     vocab.json
     token_scores.json
-  voices/
-    *.mp3                           # optional 120 CompanionVoice reference clips
+  voices/                           # Optional legacy PocketTTS reference clips ONLY (not required)
+    *.mp3
 ```
 
+- **Standard Piper/VITS English voices** come from
+  [`sahnetee/spoken-players`](https://huggingface.co/sahnetee/spoken-players)
+  (pinned revision `4d3d475137039e03424a6fe91c36310396b6290a`, English root folders only,
+  48 models / 305 speakers / ~3.45 GiB). They carry `license: other` on Hugging Face
+  and must **never** be committed or bundled in GitHub releases. See
+  `mod-twow-voice-integration/docs/EXTERNAL_VITS_VOICES.md` and
+  `mod-twow-voice-integration/tools/install_english_piper.py` for offline SHA-256
+  verification and download instructions.
 - **Whisper GGML weights** are separate from this repository and must be supplied in
   `--model-dir`. `base-q8_0` is the default expected file; `--model-variant tiny-q8_0`
   or `small-q8_0` select alternatives.
 - **Silero VAD weights** (`ggml-silero-v6.2.0.bin`) live alongside the Whisper model and
   are optional; without them the worker transcribes without the VAD pre-gate.
-- **PocketTTS ONNX weights** come from the upstream PocketTTS model exports packaged for
-  sherpa-onnx. The weights are **CC BY 4.0** (gated upstream, with use-policy/consent
-  terms); see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for attribution. All
-  seven files above must be placed directly in the `--model` directory (not nested in an
-  extra archive directory).
-- **Optional 120 `.mp3` reference clips** come from
-  [`Crono141/CompanionVoice`](https://github.com/Crono141/CompanionVoice) under
-  **GPL-3.0**. They are not included here. Stage them under the `--addon-root` layout
-  expected by the host (for example `voice_models/voices/`). Do not add non-commercial
-  CC BY-NC 4.0 embeddings or unconsented real-person voices to a voice pack.
+- **Optional legacy PocketTTS ONNX weights & 120 `.mp3` clips** are **not** required for
+  Piper/VITS. Only stage them if you explicitly run `--backend pocket`. PocketTTS weights
+  are **CC BY 4.0** (gated upstream, with use-policy/consent terms) and CompanionVoice
+  clips are **GPL-3.0**; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## `TWV1` pipe protocol
 
@@ -303,7 +331,7 @@ Header size is 13 bytes. Key frames:
 | Type | Byte | Direction | Purpose |
 |---|---|---|---|
 | `Hello` | `0x01` | Host -> Worker | Mandatory first frame; `jobId=0`, 36-byte payload (`u32 protocolVersion=1` + 32-byte non-zero launch nonce). |
-| `Ready` | `'R'` | Worker -> Host | 8-byte payload: protocol version `1` + capability bitmask (`CAP_LOCAL_STT_WHISPER` = `0x04` for STT, `CAP_LOCAL_TTS_POCKET` = `0x02` for TTS). |
+| `Ready` | `'R'` | Worker -> Host | 8-byte payload: protocol version `1` + capability bitmask (`CAP_LOCAL_STT_WHISPER` = `0x04` for STT, `CAP_LOCAL_TTS_POCKET` = `0x02` for PocketTTS, `CAP_LOCAL_TTS_VITS` = `0x200` for VITS/Piper). |
 | `SttStart` / `SttAudio16k`* / `SttEnd` | `0x10` / `0x11` / `0x12` | Host -> STT | Start job (16 kHz mono float32), append PCM, finish utterance. |
 | `SttResult` | `0x13` | STT -> Host | Transcript result payload; followed by `EndOfJob`. |
 | `Speak` | `'S'` | Host -> TTS | Versioned speak request (text, voice key, optional addon-relative reference path, speed, expiry). |
@@ -356,17 +384,23 @@ TwowVoiceIntegration.ServerOffload.TtsBackend = worker
 TwowVoiceIntegration.ServerOffload.SttBackend = worker
 TwowVoiceIntegration.ServerOffload.TtsWorkerPath = ./twow-voice-tts
 TwowVoiceIntegration.ServerOffload.SttWorkerPath = ./twow-voice-stt
-TwowVoiceIntegration.ServerOffload.TtsModelDir = voice_models/tts
+TwowVoiceIntegration.ServerOffload.TtsBackendMode = vits
+TwowVoiceIntegration.ServerOffload.TtsModelDir = voice_models/vits/spoken-players-en
+TwowVoiceIntegration.ServerOffload.TtsEspeakDataDir = /usr/share/espeak-ng-data
+TwowVoiceIntegration.ServerOffload.TtsVitsVoiceOverride =
 TwowVoiceIntegration.ServerOffload.TtsVoicesAddonRoot = voice_models
 TwowVoiceIntegration.ServerOffload.SttModelDir = voice_models/stt
 ```
 
 The host launches STT with flags including `--model-dir`, `--language`,
 `--model-variant`, `--allow-auto-detect`, `--threads`, and `--vad-threads`; it launches
-TTS with `--model`, `--addon-root`, `--threads`, and optionally `--cache-mb 0` when the
-server-side PCM cache is active. Relative paths resolve against `mangosd`'s current
-working directory, so either start `mangosd` from `<prefix>/bin` or use absolute paths in
-the module configuration.
+TTS with `--backend`, `--espeak-data`, `--model`, `--addon-root`, `--threads`, and
+optionally `--cache-mb 0` when the server-side PCM cache is active. On Windows 11 x64,
+set `TtsWorkerPath = twow-voice-tts.exe`, `SttWorkerPath = twow-voice-stt.exe`, and
+`TtsEspeakDataDir = espeak-ng-data` (and place `libespeak-ng.dll` + `espeak-ng-data/`
+next to `mangosd.exe`). Relative paths resolve against `mangosd`'s current working
+directory, so either start `mangosd` from `<prefix>/bin` or use absolute paths in the
+module configuration.
 
 ## Continuous integration
 
@@ -382,15 +416,13 @@ pull requests, and `workflow_dispatch`.
 Each job:
 
 1. fetches the pinned dependencies with `scripts/fetch-deps.sh --arch <platform>`;
-2. configures `Release` with `TWOW_BUILD_WORKER_TESTS=ON`;
+2. configures `Release` with `GGML_OPENMP=OFF`, `TWOW_ENABLE_ESPEAK_NG=ON`, and `TWOW_BUILD_WORKER_TESTS=ON` (installing `libespeak-ng-dev` and `espeak-ng-data`);
 3. builds `twow-voice-stt`, `twow-voice-tts`, and `twow-voice-workers-tests`;
 4. runs `./build/twow-voice-workers-tests`;
-5. verifies each worker with `file` (expected architecture) and `ldd` (no unresolved
-   `not found` entries);
-6. runs the live `TWV1` `Hello -> Ready -> Quit` smoke test with `--handshake-only` on
-   both workers;
-7. stages the two worker binaries and `SHA256SUMS.txt` under
-   `dist/twow-voice-workers-<arch>/`, verifies the checksums, and uploads the artifact.
+5. verifies each worker with `file` (expected architecture), `ldd` (no unresolved `not found` entries and no `libgomp`), and `objdump -T` (`GLIBC <= 2.39`);
+6. verifies `twow-voice-tts --help` exposes `--backend`, `--espeak-data`, and `--model-cache-mb`;
+7. runs the live `TWV1` `Hello -> Ready -> Quit` smoke test with `--handshake-only` on both workers (verifying `CAP_LOCAL_STT_WHISPER` and `CAP_LOCAL_TTS_VITS`);
+8. stages the two worker binaries, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.md`, and `SHA256SUMS.txt` under `dist/twow-voice-workers-<arch>/`, verifies the checksums, and uploads the artifact.
 
 ## Release archives
 

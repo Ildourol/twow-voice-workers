@@ -1,6 +1,8 @@
 // Standalone C++14 unit tests for include/workers_common/WorkerIpc.hpp.
 // Zero external dependencies: builds and runs on Linux and Windows with only a C++14 compiler.
 
+#include "workers_common/EspeakPhonemizer.hpp"
+#include "workers_common/TtsBackendPolicy.hpp"
 #include "workers_common/WorkerIpc.hpp"
 
 #include <cmath>
@@ -1833,6 +1835,157 @@ void TestPathSandboxFull() {
     CHECK_FALSE(HasAllowedReferenceExtension(""));
 }
 
+void TestTtsBackendPolicy() {
+    // Backend parsing
+    TtsBackend b = TtsBackend::Auto;
+    CHECK_TRUE(ParseBackendArg("pocket", b) && b == TtsBackend::Pocket);
+    CHECK_TRUE(ParseBackendArg("VITS", b) && b == TtsBackend::Vits);
+    CHECK_TRUE(ParseBackendArg("piper", b) && b == TtsBackend::Vits);
+    CHECK_TRUE(ParseBackendArg("auto", b) && b == TtsBackend::Auto);
+    CHECK_FALSE(ParseBackendArg("sapi", b));
+
+    // Layout auto-detection
+    CHECK_TRUE(DetectBackendFromFiles(TtsBackend::Auto, true, false, false) == TtsBackend::Pocket);
+    CHECK_TRUE(DetectBackendFromFiles(TtsBackend::Auto, false, true, true) == TtsBackend::Vits);
+    CHECK_TRUE(DetectBackendFromFiles(TtsBackend::Auto, false, true, false) == TtsBackend::Auto);
+    CHECK_TRUE(DetectBackendFromFiles(TtsBackend::Pocket, false, true, true) == TtsBackend::Auto);
+    CHECK_TRUE(DetectBackendFromFiles(TtsBackend::Vits, true, false, false) == TtsBackend::Auto);
+
+    // CLI option splitter (--name value & --name=value)
+    std::string opt, val;
+    bool inlineFlag = false;
+    SplitCliOption("--threads=2", opt, inlineFlag, val);
+    CHECK_TRUE(opt == "--threads" && inlineFlag && val == "2");
+    SplitCliOption("--model", opt, inlineFlag, val);
+    CHECK_TRUE(opt == "--model" && !inlineFlag && val.empty());
+    SplitCliOption("--backend=vits", opt, inlineFlag, val);
+    CHECK_TRUE(opt == "--backend" && inlineFlag && val == "vits");
+
+    // VITS voiceKey parser + negative traversal/injection cases
+    std::string modelId;
+    int sid = -1;
+    CHECK_TRUE(ParseVitsVoiceKey("vits:orc_male:0", modelId, sid) && modelId == "orc_male" && sid == 0);
+    CHECK_TRUE(ParseVitsVoiceKey("vits:leaders:12", modelId, sid) && modelId == "leaders" && sid == 12);
+    CHECK_FALSE(ParseVitsVoiceKey("vits:../evil:0", modelId, sid));
+    CHECK_FALSE(ParseVitsVoiceKey("vits:orc_male:-1", modelId, sid));
+    CHECK_FALSE(ParseVitsVoiceKey("vits:orc_male:99999", modelId, sid));
+    CHECK_FALSE(ParseVitsVoiceKey("r2_human_m_a:v0", modelId, sid));
+
+    // Versioned cache key separates backend, modelId, sid, speed, pitch
+    const std::string k1 = MakeVersionedPcmCacheKey(TtsBackend::Pocket, "pocket", 0, "a.mp3", "en", 1.0f, 0.0f, "hi");
+    const std::string k2 = MakeVersionedPcmCacheKey(TtsBackend::Vits, "orc_male", 0, "", "en", 1.0f, 0.0f, "hi");
+    const std::string k3 = MakeVersionedPcmCacheKey(TtsBackend::Vits, "orc_male", 1, "", "en", 1.0f, 0.0f, "hi");
+    const std::string k4 = MakeVersionedPcmCacheKey(TtsBackend::Vits, "orc_male", 1, "", "en", 1.0f, 2.0f, "hi");
+    CHECK_TRUE(k1 != k2 && k2 != k3 && k3 != k4);
+
+    // Relative TTL expiry check using real default SpeakPayload.expiryMs
+    SpeakPayload defaultSpeak;
+    CHECK_TRUE(defaultSpeak.expiryMs == kDefaultUtteranceExpiryMs);
+    CHECK_FALSE(IsTtlExpired(defaultSpeak.expiryMs, 0u));
+    CHECK_FALSE(IsTtlExpired(defaultSpeak.expiryMs, 5u));
+    CHECK_FALSE(IsTtlExpired(defaultSpeak.expiryMs, defaultSpeak.expiryMs - 1u));
+    CHECK_TRUE(IsTtlExpired(defaultSpeak.expiryMs, defaultSpeak.expiryMs));
+    CHECK_TRUE(IsTtlExpired(defaultSpeak.expiryMs, defaultSpeak.expiryMs + 1u));
+    CHECK_FALSE(IsTtlExpired(0u, 999999u));
+
+    // ByteLruCache eviction & hit/miss accounting
+    ByteLruCache<std::string, int> lru(100);
+    int out = 0;
+    CHECK_TRUE(lru.Put("a", 1, 60));
+    CHECK_TRUE(lru.Put("b", 2, 40));
+    CHECK_TRUE(lru.Get("a", out) && out == 1); // touches "a"; "b" is now LRU
+    CHECK_TRUE(lru.Put("c", 3, 55));           // evicts "b" (leaves 60) then "a" (leaves 0), inserts "c" (55)
+    CHECK_FALSE(lru.Get("b", out));
+    CHECK_FALSE(lru.Get("a", out));
+    CHECK_TRUE(lru.Get("c", out) && out == 3);
+    CHECK_TRUE(lru.Evictions() == 2 && lru.Bytes() == 55);
+    CHECK_TRUE(lru.Put("d", 4, 40));           // fits: 55 + 40 = 95 <= 100
+    CHECK_TRUE(lru.Evictions() == 2 && lru.Bytes() == 95);
+    CHECK_FALSE(lru.Put("huge", 9, 101));
+
+    // Pitch shift clamping & resampling
+    CHECK_TRUE(std::fabs(ComputePitchShiftRatio(0.0f) - 1.0f) < 1e-4f);
+    CHECK_TRUE(std::fabs(ComputePitchShiftRatio(12.0f) - ComputePitchShiftRatio(6.0f)) < 1e-4f);
+    CHECK_TRUE(std::fabs(ComputePitchShiftRatio(-12.0f) - ComputePitchShiftRatio(-6.0f)) < 1e-4f);
+    std::vector<float> in(100, 0.5f), resampled;
+    ApplyPitchResample(in, 2.0f, resampled);
+    CHECK_TRUE(resampled.size() == 50u);
+
+    // voice.json metadata parser (including has_espeak, empty, trailing junk, no partial mutation)
+    VitsVoiceMetadata meta;
+    const std::string vj = "{\"voice\":\"en-us\",\"has_espeak\":1,\"sample_rate\":22050,\"n_speakers\":7,"
+                           "\"inference\":{\"noise_scale\":0.6,\"noise_w\":0.65,\"length_scale\":1.0}}";
+    CHECK_TRUE(ParseVoiceJsonMetadata(vj, meta));
+    CHECK_TRUE(meta.sampleRate == 22050 && meta.speakerCount == 7 && meta.hasEspeak && meta.espeakVoice == "en-us");
+    CHECK_TRUE(std::fabs(meta.noiseScale - 0.6f) < 1e-4f);
+    CHECK_FALSE(ParseVoiceJsonMetadata("", meta));
+    CHECK_FALSE(ParseVoiceJsonMetadata("{}", meta));
+    CHECK_FALSE(ParseVoiceJsonMetadata("{\"sample_rate\":100}", meta));
+    CHECK_FALSE(ParseVoiceJsonMetadata("{\"sample_rate\":44100,\"n_speakers\":0}", meta));
+    CHECK_TRUE(meta.sampleRate == 22050 && meta.speakerCount == 7); // unchanged on failed parse
+    CHECK_FALSE(ParseVoiceJsonMetadata("{\"sample_rate\":22050abc}", meta));
+}
+
+void TestEspeakPhonemizerHelpers() {
+    // Voice allowlist rejects injection / traversal / spaces
+    CHECK_TRUE(IsSafeEspeakVoice("en-us"));
+    CHECK_TRUE(IsSafeEspeakVoice("en-gb-scotland"));
+    CHECK_TRUE(IsSafeEspeakVoice("es"));
+    CHECK_FALSE(IsSafeEspeakVoice(""));
+    CHECK_FALSE(IsSafeEspeakVoice("en;rm -rf /"));
+    CHECK_FALSE(IsSafeEspeakVoice("../en"));
+
+    // Strict UTF-8 decoding with IPA multi-byte codepoints (ˈ = U+02C8, ɑ = U+0251)
+    std::vector<std::int32_t> cps;
+    CHECK_TRUE(Utf8ToCodepoints("\xCB\x88h\xC9\x91", cps));
+    CHECK_TRUE(cps.size() == 3u && cps[0] == 0x02C8 && cps[1] == 'h' && cps[2] == 0x0251);
+    CHECK_FALSE(Utf8ToCodepoints("\xFF\xFE", cps));           // invalid bytes
+    CHECK_FALSE(Utf8ToCodepoints("\xC0\xAF", cps));           // overlong '/'
+    CHECK_FALSE(Utf8ToCodepoints("\xED\xA0\x80", cps));       // UTF-16 surrogate
+
+    // Sentence splitting & flattened SherpaOnnxGenerationConfig buffers
+    const std::vector<std::string> sents = SplitSentencesUtf8("Hello world. Ready!\nWait?");
+    CHECK_TRUE(sents.size() == 3u && sents[0] == "Hello world." && sents[1] == "Ready!" && sents[2] == "Wait?");
+    std::vector<std::int32_t> flat, lens;
+    CHECK_TRUE(BuildEspeakPhonemeBuffer(sents, flat, lens));
+    CHECK_TRUE(lens.size() == 3u && lens[0] == 12 && lens[1] == 6 && lens[2] == 5);
+    CHECK_TRUE(static_cast<std::int32_t>(flat.size()) == lens[0] + lens[1] + lens[2]);
+    std::vector<std::string> emptyList;
+    CHECK_FALSE(BuildEspeakPhonemeBuffer(emptyList, flat, lens));
+
+    // When compiled without TWOW_USE_ESPEAK_NG, phonemizer fails closed truthfully
+    EspeakPhonemizer ph;
+    std::string err;
+    CHECK_FALSE(ph.Initialize("", "en-us", err));
+    CHECK_FALSE(err.empty());
+    CHECK_FALSE(ph.IsReady());
+    CHECK_FALSE(ph.SetVoice("es", err));
+
+    // VITS pack auto race/gender mapping + deterministic speaker id
+    CHECK_TRUE(IsSafeVitsModelId("orc_male"));
+    CHECK_TRUE(IsSafeVitsModelId("bloodelf_female"));
+    CHECK_FALSE(IsSafeVitsModelId("../orc_male"));
+    CHECK_FALSE(IsSafeVitsModelId(""));
+    std::vector<std::string> avail;
+    avail.push_back("bloodelf_female");
+    avail.push_back("goblin_male");
+    avail.push_back("human_female");
+    avail.push_back("human_male");
+    avail.push_back("orc_female");
+    avail.push_back("orc_male");
+    CHECK_TRUE(MapRaceSexToVitsModelId("2", 1u, avail) == "orc_male");
+    CHECK_TRUE(MapRaceSexToVitsModelId("2", 2u, avail) == "orc_female");
+    CHECK_TRUE(MapRaceSexToVitsModelId("10", 2u, avail) == "bloodelf_female");
+    CHECK_TRUE(MapRaceSexToVitsModelId("highelf", 2u, avail) == "bloodelf_female");
+    CHECK_TRUE(MapRaceSexToVitsModelId("9", 1u, avail) == "goblin_male");
+    CHECK_TRUE(MapRaceSexToVitsModelId("scourge", 2u, avail) == "human_female");
+    CHECK_TRUE(MapRaceSexToVitsModelId("", 0u, avail) == "human_male");
+    const int sid1 = PickDeterministicVitsSpeakerId("Thrall", 7);
+    const int sid2 = PickDeterministicVitsSpeakerId("thrall", 7);
+    CHECK_TRUE(sid1 == sid2 && sid1 >= 0 && sid1 < 7);
+    CHECK_TRUE(PickDeterministicVitsSpeakerId("Thrall", 1) == 0);
+}
+
 int RunAll() {
     TestByteCodecs();
     TestFrameCodec();
@@ -1842,6 +1995,8 @@ int RunAll() {
     TestSttResultCodec();
     TestTextSanitizers();
     TestPathSandboxFull();
+    TestTtsBackendPolicy();
+    TestEspeakPhonemizerHelpers();
     return g_failures == 0 ? 0 : 1;
 }
 

@@ -41,7 +41,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bzip2 file binutils curl ca-certificates
+            bzip2 file binutils curl ca-certificates libespeak-ng-dev espeak-ng-data
 
       - name: Fetch pinned dependencies
         run: |
@@ -53,6 +53,8 @@ jobs:
         run: |
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_OPENMP=OFF \
+            -DTWOW_ENABLE_ESPEAK_NG=ON \
             -DTWOW_DEPS_DIR="${{ github.workspace }}/deps" \
             -DTWOW_BUILD_WORKER_TESTS=ON
 
@@ -80,6 +82,34 @@ jobs:
             printf '%s\n' "${ldd_out}"
             if printf '%s\n' "${ldd_out}" | grep -Fq "not found"; then
               echo "ERROR: ${bin} has unresolved shared library dependencies" >&2
+              exit 1
+            fi
+            if printf '%s\n' "${ldd_out}" | grep -Fq "libgomp"; then
+              echo "ERROR: ${bin} links libgomp (not guaranteed on Ubuntu 24.04 Minimal; disable OpenMP or declare libgomp1)" >&2
+              exit 1
+            fi
+            echo "== max GLIBC symbol version: ${bin}"
+            obj_out="$(objdump -T "${bin}")"
+            max_glibc="$(printf '%s\n' "${obj_out}" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -n1)"
+            if [ -z "${max_glibc}" ]; then
+              echo "ERROR: could not determine GLIBC symbol versions for ${bin}" >&2
+              exit 1
+            fi
+            echo "max GLIBC: ${max_glibc}"
+            ver="${max_glibc#GLIBC_}"
+            if [ "$(printf '%s\n2.39\n' "${ver}" | sort -V | tail -n1)" != "2.39" ]; then
+              echo "ERROR: ${bin} requires ${max_glibc} > GLIBC_2.39 (Ubuntu 24.04 OCI target)" >&2
+              exit 1
+            fi
+          done
+
+      - name: Verify Piper/VITS CLI capabilities (--help)
+        run: |
+          help_out="$(./build/twow-voice-tts --help)"
+          printf '%s\n' "${help_out}"
+          for flag in "--backend" "--espeak-data" "--model-cache-mb"; do
+            if ! printf '%s\n' "${help_out}" | grep -Fq "${flag}"; then
+              echo "ERROR: twow-voice-tts --help is missing expected Piper/VITS flag ${flag}" >&2
               exit 1
             fi
           done
@@ -117,7 +147,7 @@ jobs:
               stream.flush()
 
 
-          def smoke(binary):
+          def smoke(binary, expected_cap):
               nonce = bytes(range(1, 33))
               hello = struct.pack('<I', 1) + nonce
               errfile = tempfile.TemporaryFile()
@@ -157,6 +187,11 @@ jobs:
                   ready_version, capabilities = struct.unpack('<II', payload)
                   if ready_version != 1:
                       raise RuntimeError('unexpected Ready protocol version %d' % ready_version)
+                  if (capabilities & expected_cap) == 0:
+                      raise RuntimeError(
+                          'expected capability bit 0x%08x in Ready capabilities=0x%08x'
+                          % (expected_cap, capabilities)
+                      )
                   print(
                       'Ready: protocolVersion=%d capabilities=0x%08x'
                       % (ready_version, capabilities)
@@ -193,8 +228,8 @@ jobs:
               print('OK: %s Hello -> Ready -> Quit (--handshake-only)' % binary)
 
 
-          for arg in sys.argv[1:]:
-              smoke(arg)
+          smoke(sys.argv[1], 0x04)   # CAP_LOCAL_STT_WHISPER
+          smoke(sys.argv[2], 0x200)  # CAP_LOCAL_TTS_VITS
           PY
 
       - name: Stage binaries and generate SHA256SUMS.txt
@@ -202,7 +237,7 @@ jobs:
           stage="dist/twow-voice-workers-${{ matrix.arch }}"
           rm -rf "${stage}"
           mkdir -p "${stage}"
-          cp build/twow-voice-stt build/twow-voice-tts "${stage}/"
+          cp build/twow-voice-stt build/twow-voice-tts LICENSE THIRD_PARTY_NOTICES.md README.md "${stage}/"
           (
             cd "${stage}"
             sha256sum twow-voice-stt twow-voice-tts > SHA256SUMS.txt

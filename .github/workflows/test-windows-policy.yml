@@ -1,0 +1,32 @@
+name: Test Windows x64 Policy & IPC
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-policy-tests:
+    name: Windows x64 Standalone IPC & Policy Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and run twow-voice-workers-tests (MSVC /std:c++14 /W4)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSPATH=%%i"
+          if "%VSPATH%"=="" exit /b 1
+          call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++14 /EHsc /W4 /O2 /Iinclude /Iinclude\workers_common src\tests\ipc_smoke_test.cpp /Fe:twow-voice-workers-tests.exe
+          if errorlevel 1 exit /b 1
+          twow-voice-workers-tests.exe
+          if errorlevel 1 exit /b 1
